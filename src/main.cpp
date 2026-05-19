@@ -1,5 +1,6 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
+#include "led.h"
 #include "zigbee.h"
 #include "button.h"
 
@@ -16,6 +17,7 @@ extern "C" void app_main() {
 
     ESP_LOGI(MAIN_TAG, "Starting Zigbee end device");
 
+    Led::get().start();
     ZigbeeDevice::get().start();
     Button::start();
 }

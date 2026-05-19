@@ -1,3 +1,6 @@
 .pio/
 .venv/
-sdkconfig
+managed_components/
+sdkconfig.esp32-c6
+CMakeLists.txt
+

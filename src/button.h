@@ -3,15 +3,21 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "led.h"
 #include "zigbee.h"
 
 static const char *const BTN_TAG = "button";
 
-// GPIO9 = BOOT button on ESP32-C6 DevKitC-1, active LOW, internal pull-up
-static const gpio_num_t BUTTON_GPIO     = GPIO_NUM_9;
-static const uint32_t   DEBOUNCE_MS     = 30;
-static const uint32_t   LONG_PRESS_MS   = 10000;
-static const uint32_t   POLL_MS         = 10;
+static const gpio_num_t BUTTON_GPIO      = GPIO_NUM_9;
+static const uint32_t   DEBOUNCE_MS      = 30;
+static const uint32_t   WARN_PRESS_MS    = 2000;   // start flashing orange
+static const uint32_t   LONG_PRESS_MS    = 10000;  // solid orange — release to reset
+static const uint32_t   POLL_MS          = 10;
+
+static inline uint32_t now_ms() {
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
 
 class Button {
 public:
@@ -29,9 +35,10 @@ public:
 
 private:
     static void task_(void *) {
-        bool     pressed       = false;
-        uint32_t press_start   = 0;
-        bool     long_fired    = false;
+        bool     pressed      = false;
+        uint32_t press_start  = 0;
+        bool     warned       = false;
+        bool     ready        = false;
 
         for (;;) {
             vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -39,26 +46,45 @@ private:
             bool raw = (gpio_get_level(BUTTON_GPIO) == 0);
 
             if (raw && !pressed) {
-                // Debounce: wait and re-check
+                // Debounce
                 vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
                 if (gpio_get_level(BUTTON_GPIO) != 0) continue;
                 pressed     = true;
-                long_fired  = false;
-                press_start = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                ESP_LOGI(BTN_TAG, "Press started");
-            } else if (!raw && pressed) {
-                uint32_t held = xTaskGetTickCount() * portTICK_PERIOD_MS - press_start;
-                pressed = false;
-                if (!long_fired && held >= DEBOUNCE_MS) {
-                    ESP_LOGI(BTN_TAG, "Short press (%u ms)", held);
-                    ZigbeeDevice::get().send_toggle();
+                warned      = false;
+                ready       = false;
+                press_start = now_ms();
+
+            } else if (raw && pressed) {
+                uint32_t held = now_ms() - press_start;
+
+                if (!warned && held >= WARN_PRESS_MS) {
+                    warned = true;
+                    Led::get().set(LedState::LONG_WARNING);
                 }
-            } else if (raw && pressed && !long_fired) {
-                uint32_t held = xTaskGetTickCount() * portTICK_PERIOD_MS - press_start;
-                if (held >= LONG_PRESS_MS) {
-                    long_fired = true;
-                    ESP_LOGI(BTN_TAG, "Long press — factory reset");
+                if (!ready && held >= LONG_PRESS_MS) {
+                    ready = true;
+                    Led::get().set(LedState::LONG_READY);
+                }
+
+            } else if (!raw && pressed) {
+                uint32_t held = now_ms() - press_start;
+                pressed = false;
+
+                if (ready) {
+                    // Full long press completed — reset on release
+                    ESP_LOGI(BTN_TAG, "Long press released (%lu ms) — factory reset", (unsigned long)held);
+                    Led::get().set(LedState::RESETTING);
+                    vTaskDelay(pdMS_TO_TICKS(800));
                     ZigbeeDevice::get().factory_reset();
+                } else if (warned) {
+                    // Cancelled — restore LED
+                    ESP_LOGI(BTN_TAG, "Long press cancelled (%lu ms)", (unsigned long)held);
+                    Led::get().set(ZigbeeDevice::get().joined() ? LedState::JOINED : LedState::STEERING);
+                } else {
+                    // Short press
+                    ESP_LOGI(BTN_TAG, "Short press (%lu ms)", (unsigned long)held);
+                    Led::get().set(LedState::PRESSED);
+                    ZigbeeDevice::get().send_toggle();
                 }
             }
         }
